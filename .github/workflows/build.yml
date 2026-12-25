@@ -1,0 +1,127 @@
+name: Build Android x86_64 Freedreno drivers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison cmake curl flex glslang-tools libelf-dev libglslang-dev \
+            libxml2-dev ninja-build python3-dev python3-mako python3-packaging \
+            python3-pip python3-ply python3-yaml unzip xz-utils zlib1g-dev
+          python3 -m pip install --user --break-system-packages meson
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build Mesa Android drivers for x86_64
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mesa_version=26.3.2
+          libdrm_version=2.4.133
+          ndk_version=r28c
+          work="$RUNNER_TEMP/mesa-build"
+          mkdir -p "$work" "$GITHUB_WORKSPACE/out"
+          cd "$work"
+
+          curl -fL --retry 3 -o "mesa-${mesa_version}.tar.xz" \
+            "https://archive.mesa3d.org/mesa-${mesa_version}.tar.xz"
+          echo "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d  mesa-${mesa_version}.tar.xz" | sha256sum -c -
+          tar -xf "mesa-${mesa_version}.tar.xz"
+
+          curl -fL --retry 3 -o "libdrm-${libdrm_version}.tar.xz" \
+            "https://dri.freedesktop.org/libdrm/libdrm-${libdrm_version}.tar.xz"
+          echo "fc68f9d0ba2ea63c9432a299e14fea09fad7a8a66e8039fcd7802ca59f77b4f5  libdrm-${libdrm_version}.tar.xz" | sha256sum -c -
+          install -Dm644 "libdrm-${libdrm_version}.tar.xz" \
+            "mesa-${mesa_version}/subprojects/packagecache/libdrm-${libdrm_version}.tar.xz"
+
+          curl -fL --retry 3 -o "android-ndk-${ndk_version}-linux.zip" \
+            "https://dl.google.com/android/repository/android-ndk-${ndk_version}-linux.zip"
+          echo "dfb20d396df28ca02a8c708314b814a4d961dc9074f9a161932746f815aa552f  android-ndk-${ndk_version}-linux.zip" | sha256sum -c -
+          unzip -q "android-ndk-${ndk_version}-linux.zip" \
+            "android-ndk-${ndk_version}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/*" \
+            "android-ndk-${ndk_version}/toolchains/llvm/prebuilt/linux-x86_64/bin/*"
+          ndk="$work/android-ndk-${ndk_version}/toolchains/llvm/prebuilt/linux-x86_64"
+
+          cat > "$work/android-cross.ini" <<EOF
+          [binaries]
+          c = ['$ndk/bin/x86_64-linux-android30-clang']
+          cpp = ['$ndk/bin/x86_64-linux-android30-clang++', '-static-libstdc++']
+          ar = '$ndk/bin/llvm-ar'
+          strip = '$ndk/bin/llvm-strip'
+          pkg-config = '/usr/bin/false'
+
+          [built-in options]
+          cpp_args = ['-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables']
+          cpp_link_args = ['-static-libstdc++']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          EOF
+
+          meson setup "$work/build-android" "$work/mesa-${mesa_version}" \
+            --cross-file "$work/android-cross.ini" \
+            --wrap-mode=nodownload \
+            --buildtype=release \
+            -Db_ndebug=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=30 \
+            -Dandroid-stub=true \
+            -Dandroid-strict=false \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers=freedreno \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=msm \
+            -Degl=enabled \
+            -Dgbm=enabled \
+            -Dgbm-backends-path=/vendor/lib64 \
+            -Dllvm=disabled \
+            -Dallow-fallback-for=libdrm \
+            -Dlibdrm:default_library=static \
+            -Dbuild-tests=false
+          meson compile -C "$work/build-android" -j2
+
+          build="$work/build-android"
+          out="$GITHUB_WORKSPACE/out/vendor/lib64"
+          install -D "$build/src/freedreno/vulkan/libvulkan_freedreno.so" \
+            "$out/hw/vulkan.freedreno.so"
+          install -D "$build/src/gallium/targets/dri/libgallium_dri.so" \
+            "$out/libgallium_dri.so"
+          install -D "$build/src/gbm/libgbm_mesa.so" "$out/libgbm_mesa.so"
+          install -D "$build/src/gbm/backends/dri/dri_gbm.so" "$out/dri_gbm.so"
+          install -D "$build/src/egl/libEGL.so" "$out/egl/libEGL_mesa.so"
+          install -D "$build/src/mesa/glapi/es2api/libGLESv2.so" \
+            "$out/egl/libGLESv2_mesa.so"
+          install -D "$build/src/mesa/glapi/es1api/libGLESv1_CM.so" \
+            "$out/egl/libGLESv1_CM_mesa.so"
+          install -D "$work/mesa-${mesa_version}/docs/license.rst" \
+            "$GITHUB_WORKSPACE/out/MESA-LICENSE.rst"
+
+          for so in $(find "$GITHUB_WORKSPACE/out/vendor" -name '*.so'); do
+            "$ndk/bin/llvm-readelf" -h "$so" | grep -q 'Machine:.*X86-64'
+          done
+          cd "$GITHUB_WORKSPACE/out"
+          zip -qr "$GITHUB_WORKSPACE/freedreno-x86_64-android.zip" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freedreno-x86_64-android
+          path: freedreno-x86_64-android.zip
+          if-no-files-found: error
+          retention-days: 30
