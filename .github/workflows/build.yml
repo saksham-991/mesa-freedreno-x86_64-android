@@ -60,9 +60,11 @@ jobs:
           cat > "$work/android-cross.ini" <<EOF
           [binaries]
           c = ['$ndk/bin/x86_64-linux-android30-clang']
-          cpp = ['$ndk/bin/x86_64-linux-android30-clang++', '-static-libstdc++']
+          cpp = ['$ndk/bin/x86_64-linux-android30-clang++']
           ar = '$ndk/bin/llvm-ar'
           strip = '$ndk/bin/llvm-strip'
+          c_ld = '$ndk/bin/ld.lld'
+          cpp_ld = '$ndk/bin/ld.lld'
           pkg-config = '/usr/bin/false'
 
           [built-in options]
